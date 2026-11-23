@@ -237,19 +237,6 @@ body::before {
   align-items: center;
 }
 
-.badge-free {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--text-dim);
-  border: 1px solid var(--border-subtle);
-}
-
-.badge-pro {
-  background: rgba(212, 175, 55, 0.2) !important;
-  color: var(--gold) !important;
-  border: 1px solid var(--gold) !important;
-  box-shadow: 0 0 10px rgba(212, 175, 55, 0.3);
-}
-
 .status-badge {
   display: inline-flex;
   align-items: center;

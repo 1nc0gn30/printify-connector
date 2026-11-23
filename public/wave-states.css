@@ -174,10 +174,6 @@
   font-style: italic;
 }
 
-#license-status:empty {
-  display: none;
-}
-
 /* 4. Error & Invalid Validation Presentation */
 .form-control:invalid:not(:placeholder-shown),
 input:invalid:not(:placeholder-shown) {
@@ -200,10 +196,6 @@ input:invalid:focus {
   background-color: rgba(239, 68, 68, 0.05);
 }
 
-#license-status {
-  transition: opacity 160ms ease;
-}
-
 /* 5. Motion Choreography & prefers-reduced-motion Guarantees */
 @media (prefers-reduced-motion: reduce) {
   .btn,
@@ -211,8 +203,7 @@ input:invalid:focus {
   .dropzone,
   .modal-close,
   .data-table tbody tr,
-  .footer a,
-  #license-status {
+  .footer a {
     transition: none !important;
     transform: none !important;
     animation: none !important;

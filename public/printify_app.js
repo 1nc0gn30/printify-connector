@@ -144,14 +144,9 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 function initOpenAccessState() {
-  const proBadge = document.getElementById("licenseBadge") || document.getElementById("pro-badge") || document.getElementById("proStatusBadge");
-  if (proBadge) {
-    proBadge.innerText = "✦ OPEN SOURCE";
-    proBadge.classList.remove("badge-free");
-    proBadge.classList.add("badge-pro");
-    proBadge.style.background = "rgba(212, 175, 55, 0.2)";
-    proBadge.style.color = "var(--gold)";
-    proBadge.style.borderColor = "var(--gold)";
+  const openAccessBadge = document.getElementById("openAccessBadge");
+  if (openAccessBadge) {
+    openAccessBadge.innerText = "✦ 100% OPEN ACCESS";
   }
 }
 
