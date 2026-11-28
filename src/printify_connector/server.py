@@ -23,6 +23,63 @@ from .catalog import (
 from . import __version__
 from .margin_engine import calculate_multi_channel_margins, calculate_shipping_rates
 
+_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+_MAX_BODY_BYTES = 1_048_576  # 1 MiB cap on JSON request bodies.
+
+
+class _BadRequest(Exception):
+    """Malformed request (bad Content-Length or JSON body) → HTTP 400."""
+
+
+class _BodyTooLarge(Exception):
+    """Oversized request body → HTTP 413."""
+
+
+def _is_trusted_host(value) -> bool:
+    """True only for loopback Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    import ipaddress as _ip
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        hostname = host[1:].split("]")[0]
+    else:
+        try:
+            return _ip.ip_address(host).is_loopback
+        except ValueError:
+            hostname = host.split(":")[0].strip().lower()
+    return hostname in _TRUSTED_HOSTS
+
+
+def _parse_float(value, default, minimum=None, maximum=None, name="parameter"):
+    """Bounded float parsing (raises _BadRequest on garbage)."""
+    if value is None or value == "":
+        return default
+    try:
+        number = float(value)
+    except (ValueError, TypeError):
+        raise _BadRequest(f"Invalid {name}: must be a number")
+    if minimum is not None:
+        number = max(number, minimum)
+    if maximum is not None:
+        number = min(number, maximum)
+    return number
+
+
+def _parse_int(value, default, minimum=None, maximum=None, name="parameter"):
+    """Bounded int parsing (raises _BadRequest on garbage)."""
+    if value is None or value == "":
+        return default
+    try:
+        number = int(value)
+    except (ValueError, TypeError):
+        raise _BadRequest(f"Invalid {name}: must be an integer")
+    if minimum is not None:
+        number = max(number, minimum)
+    if maximum is not None:
+        number = min(number, maximum)
+    return number
+
 
 def _is_local_origin(origin) -> bool:
     """Browser Origin check. No Origin header = non-browser client (CLI/agent): allowed.
@@ -47,6 +104,9 @@ def _cors_origin(handler) -> str:
 class PrintifyRequestHandler(SimpleHTTPRequestHandler):
     """Handles static files from public/ and JSON API endpoints."""
 
+    server_version = "Printify"
+    sys_version = ""
+
     def __init__(self, *args, **kwargs):
         # Set directory to the package public folder
         public_dir = os.path.join(
@@ -54,6 +114,62 @@ class PrintifyRequestHandler(SimpleHTTPRequestHandler):
             "public"
         )
         super().__init__(*args, directory=public_dir, **kwargs)
+
+    def _deny_non_loopback_host(self) -> bool:
+        """Reject DNS-rebinding style Host headers with 403. True when denied."""
+        if not _is_trusted_host(self.headers.get("Host", "")):
+            self._send_json({"error": "Forbidden: non-loopback Host header"}, status=HTTPStatus.FORBIDDEN)
+            return True
+        return False
+
+    def _send_security_headers(self) -> None:
+        """Loopback-hardened security headers on every response.
+
+        No X-Frame-Options on purpose: it cannot express an allowlist and
+        SAMEORIGIN would break the first-party Studio embed on :3000. The
+        CSP frame-ancestors allowlist below is the enforced policy.
+        """
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        # NOTE: script/style 'unsafe-inline' covers this page's own first-party
+        # init script + presentational attributes (audited: no eval, no remote
+        # code, no external fetches — all scripts same-origin). Google Fonts
+        # allowlisted for the JetBrains Mono / Space Grotesk webfonts.
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "img-src 'self' data: blob:; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
+            "connect-src 'self' http://127.0.0.1:* http://localhost:*; "
+            "frame-ancestors 'self' http://127.0.0.1:3000 http://localhost:3000 http://127.0.0.1:* http://localhost:*; "
+            "base-uri 'self'; "
+            "object-src 'none'",
+        )
+
+    def end_headers(self) -> None:
+        self._send_security_headers()
+        super().end_headers()
+
+    def _read_json_body(self):
+        """Read and parse JSON request body (1 MiB cap; errors raise)."""
+        raw_len = (self.headers.get("Content-Length", "0") or "0").split(",")[0].strip()
+        try:
+            content_len = int(raw_len) if raw_len else 0
+        except ValueError:
+            raise _BadRequest("Invalid Content-Length")
+        if content_len < 0:
+            raise _BadRequest("Invalid Content-Length")
+        if content_len > _MAX_BODY_BYTES:
+            raise _BodyTooLarge("Payload Too Large")
+        if content_len == 0:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(content_len).decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as e:
+            raise _BadRequest(f"Invalid JSON payload: {e}")
+        return data if isinstance(data, dict) else {}
 
     def _send_json(self, data, status=HTTPStatus.OK):
         """Serialize and send JSON response with standard CORS headers."""
@@ -69,6 +185,8 @@ class PrintifyRequestHandler(SimpleHTTPRequestHandler):
 
     def do_OPTIONS(self):
         """Handle CORS pre-flight requests."""
+        if self._deny_non_loopback_host():
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -77,6 +195,8 @@ class PrintifyRequestHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         """Handle GET requests for static assets and API queries."""
+        if self._deny_non_loopback_host():
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
         query = parse_qs(parsed.query)
@@ -145,6 +265,9 @@ class PrintifyRequestHandler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):
+        """Handle POST calculation and auditing requests."""
+        if self._deny_non_loopback_host():
+            return
         if not _is_local_origin(self.headers.get("Origin")):
             _body = b'{"error": "cross-origin request blocked"}'
             self.send_response(403)
@@ -153,52 +276,61 @@ class PrintifyRequestHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(_body)
             return
-        """Handle POST calculation and auditing requests."""
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
 
-        # Read JSON body safely
+        # Read JSON body safely (1 MiB cap; errors raise)
         try:
-            content_length = int(self.headers.get("Content-Length", 0))
-            if content_length > 1024 * 1024:  # 1 MB limit
-                return self._send_json({"error": "Payload exceeds 1MB limit"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-            body_bytes = self.rfile.read(content_length)
-            body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
-        except Exception as e:
-            return self._send_json({"error": f"Invalid JSON body: {str(e)}"}, status=HTTPStatus.BAD_REQUEST)
+            body = self._read_json_body()
+        except _BodyTooLarge as e:
+            return self._send_json({"error": str(e)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        except _BadRequest as e:
+            return self._send_json({"error": str(e)}, status=HTTPStatus.BAD_REQUEST)
 
         # Margin Calculation
         if path == "/api/margins":
-            bp_id = body.get("blueprintId", "bella_canvas_3001")
-            retail_price = float(body.get("retailPrice", 28.00))
-            shipping_charged = float(body.get("shippingCharged", 4.99))
-            is_premium = bool(body.get("hasPrintifyPremium", False))
-            target_margin = float(body.get("targetMarginPct", 40.0))
+            try:
+                bp_id = body.get("blueprintId", "bella_canvas_3001")
+                retail_price = _parse_float(body.get("retailPrice", 28.00), 28.00, 0, 1e9, "retailPrice")
+                shipping_charged = _parse_float(body.get("shippingCharged", 4.99), 4.99, 0, 1e9, "shippingCharged")
+                is_premium = bool(body.get("hasPrintifyPremium", False))
+                target_margin = _parse_float(body.get("targetMarginPct", 40.0), 40.0, 0, 100, "targetMarginPct")
+            except _BadRequest as e:
+                return self._send_json({"error": str(e)}, status=HTTPStatus.BAD_REQUEST)
 
-            res = calculate_multi_channel_margins(
-                blueprint_id=bp_id,
-                retail_price=retail_price,
-                shipping_charged=shipping_charged,
-                has_printify_premium=is_premium,
-                target_margin_pct=target_margin
-            )
+            try:
+                res = calculate_multi_channel_margins(
+                    blueprint_id=bp_id,
+                    retail_price=retail_price,
+                    shipping_charged=shipping_charged,
+                    has_printify_premium=is_premium,
+                    target_margin_pct=target_margin
+                )
+            except ValueError as e:
+                return self._send_json({"error": str(e)}, status=HTTPStatus.BAD_REQUEST)
             return self._send_json({"success": True, "calculation": res})
 
         # Artwork DPI & Dimension Auditor
         if path == "/api/audit":
-            bp_id = body.get("blueprintId", "bella_canvas_3001")
-            width_px = int(body.get("widthPx", 4500))
-            height_px = int(body.get("heightPx", 5100))
-            file_name = body.get("fileName", "design.png")
-            file_size_bytes = int(body.get("fileSizeBytes", 4 * 1024 * 1024))
+            try:
+                bp_id = body.get("blueprintId", "bella_canvas_3001")
+                width_px = _parse_int(body.get("widthPx", 4500), 4500, 1, 30000, "widthPx")
+                height_px = _parse_int(body.get("heightPx", 5100), 5100, 1, 30000, "heightPx")
+                file_name = body.get("fileName", "design.png")
+                file_size_bytes = _parse_int(body.get("fileSizeBytes", 4 * 1024 * 1024), 4 * 1024 * 1024, 0, 1_000_000_000, "fileSizeBytes")
+            except _BadRequest as e:
+                return self._send_json({"error": str(e)}, status=HTTPStatus.BAD_REQUEST)
 
-            audit = audit_artwork_dimensions(
-                blueprint_id=bp_id,
-                width_px=width_px,
-                height_px=height_px,
-                file_name=file_name,
-                file_size_bytes=file_size_bytes
-            )
+            try:
+                audit = audit_artwork_dimensions(
+                    blueprint_id=bp_id,
+                    width_px=width_px,
+                    height_px=height_px,
+                    file_name=file_name,
+                    file_size_bytes=file_size_bytes
+                )
+            except ValueError as e:
+                return self._send_json({"error": str(e)}, status=HTTPStatus.BAD_REQUEST)
             return self._send_json({"success": True, "audit": audit})
 
         # Shipping Rates
@@ -207,7 +339,10 @@ class PrintifyRequestHandler(SimpleHTTPRequestHandler):
             destination = body.get("destination", "US")
             is_express = bool(body.get("isExpress", False))
 
-            rates = calculate_shipping_rates(bp_id, destination, is_express)
+            try:
+                rates = calculate_shipping_rates(bp_id, destination, is_express)
+            except ValueError as e:
+                return self._send_json({"error": str(e)}, status=HTTPStatus.BAD_REQUEST)
             return self._send_json({"success": True, "shipping": rates})
 
         # Generate Printify Order / Product Creation Payload
